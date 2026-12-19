@@ -787,8 +787,8 @@ static int io_range(torrent_t*t,uint64_t off,uint8_t*buf,size_t n,int wr) {
 static uint32_t piece_len(torrent_t *t, uint32_t i) {
     return (i == t->npieces - 1) ? (uint32_t)(t->total - (uint64_t)i * t->plen) : t->plen;
 }
-// This exception is restricted to the built-in, public Creative Commons connection test.
-static int skynet_one_piece_test(const torrent_t*t){
+// Native storage and cooperative stop are restricted to the pinned public Creative Commons test.
+static int skynet_public_test(const torrent_t*t){
 #ifndef PORTAL_HOST
     static const uint8_t bbb_hash[20]={0xdd,0x82,0x55,0xec,0xdc,0x7c,0xa5,0x5f,0xb0,0xbb,0xf8,0x13,0x23,0xd8,0x70,0x62,0xdb,0x1f,0x6d,0x1c};
     return callbacks&&callbacks->diagnostic_one_piece&&t->total==UINT64_C(276445467)&&t->plen==262144&&t->npieces==1055&&t->nfiles==3&&!memcmp(t->ihash,bbb_hash,20);
@@ -1142,7 +1142,7 @@ static void piece_done(torrent_t*t,int a,int64_t now){
     if(trace_first)LOG("SKYNET V001 first-piece progress callback END; stopped callback BEGIN");
     int stop_after_piece=stopped();
     if(trace_first)LOG("SKYNET V001 first-piece stopped callback END result=%d",stop_after_piece);
-    if(stop_after_piece||skynet_one_piece_test(t)){g_stopped=1;g_halt=1;LOG("SKYNET V002 piece requested swarm halt");}
+    if(stop_after_piece){g_stopped=1;g_halt=1;LOG("SKYNET V005 stop requested by callback");}
     (void)now;
 }
 static void bf_merge(torrent_t*t,conn_t*c,const uint8_t*src){
@@ -1443,7 +1443,7 @@ cleanup:
     shutdown_start=now_ms();
     __atomic_store_n(&g_quit,1,__ATOMIC_RELEASE);
 #ifndef PORTAL_HOST
-    if(skynet_one_piece_test(t)){
+    if(skynet_public_test(t)){
         LOG("SKYNET V003 cooperative stop; resolver abort omitted for public diagnostic only; threads http=%d udp=%d dht=%d",th_ok[0],th_ok[1],th_ok[2]);
     }else{
         for(int i=0;i<3;i++)if(rids[i]>=0){LOG("SKYNET V001 resolver abort BEGIN slot=%d id=%d",i,rids[i]);sceNetResolverAbort(rids[i],0);LOG("SKYNET V001 resolver abort END slot=%d",i);}
@@ -1465,15 +1465,16 @@ cleanup:
 }
 
 #ifndef PORTAL_HOST
-// Diagnostic only: FreeBSD 9 statfs prefix is a hypothesis, not a PS4 ABI guarantee.
+// v004 measured a 472-byte FreeBSD 9 layout; v005 requires two valid measurements.
 // Resolve the native export at runtime; do not add a mandatory new import.
-static int skynet_probe_native_fstatfs(int fd){
+static int skynet_probe_native_fstatfs(int fd,uint64_t*available){
+    uint64_t prev_unit=0,prev_blocks=0,min_available=UINT64_MAX;
     _Static_assert(sizeof(OrbisKernelModuleInfo)==352,"PS4 module-info ABI");
     typedef int (*native_fstatfs_fn)(int,void*);
     OrbisKernelModule handles[256]={0};size_t count=0;
     int mr=sceKernelGetModuleList(handles,256,&count);
     LOG("SKYNET V004 module list rc=0x%08x count=%u",(unsigned)mr,(unsigned)count);
-    if(mr)return 0;
+    if(mr)return -1;
     void *symbol=NULL;
     for(size_t i=0;i<count&&i<256;i++){
         OrbisKernelModuleInfo info={0};info.size=sizeof info;
@@ -1486,7 +1487,7 @@ static int skynet_probe_native_fstatfs(int fd){
         if(!dr&&symbol)break;
         symbol=NULL;
     }
-    if(!symbol){LOG("SKYNET V004 native _fstatfs unavailable");return 0;}
+    if(!symbol){LOG("SKYNET V004 native _fstatfs unavailable");return -1;}
     native_fstatfs_fn call=(native_fstatfs_fn)symbol;
     // Oversized, aligned output supports measuring the actual write extent without
     // assuming that the legacy 472-byte FreeBSD statfs is the console's layout.
@@ -1503,16 +1504,22 @@ static int skynet_probe_native_fstatfs(int fd){
         for(size_t i=0;i<sizeof p.after;i++)if(((const unsigned char*)p.after)[i]!=pattern)guard++;
         LOG("SKYNET V004 native fstatfs END pass=%u rc=%d errno=%d changed=%u extent=%u guard=%u",pass,rc,e,(unsigned)changed,(unsigned)last,(unsigned)guard);
         if(guard){LOG("SKYNET V004 guard changed; ending probe");return -1;}
-        if(rc||!changed)continue;
+        if(rc||last!=472||changed<56)return -1;
         uint32_t version,type;uint64_t unit,iosize,blocks,bfree;int64_t bavail;
         memcpy(&version,raw,4);memcpy(&type,raw+4,4);
         memcpy(&unit,raw+16,8);memcpy(&iosize,raw+24,8);
         memcpy(&blocks,raw+32,8);memcpy(&bfree,raw+40,8);memcpy(&bavail,raw+48,8);
         int valid=last>=56&&version==UINT32_C(0x20030518)&&unit>=512&&unit<=1048576&&!(unit&(unit-1))&&blocks>0&&bfree<=blocks&&bavail>=0&&(uint64_t)bavail<=bfree&&blocks<=UINT64_MAX/unit;
         LOG("SKYNET V004 legacy prefix version=0x%08x type=%u bsize=%llu iosize=%llu blocks=%llu bfree=%llu bavail=%lld plausible=%d",version,type,(unsigned long long)unit,(unsigned long long)iosize,(unsigned long long)blocks,(unsigned long long)bfree,(long long)bavail,valid);
-        if(valid)LOG("SKYNET V004 candidate available_bytes=%llu total_bytes=%llu (diagnostic only)",(unsigned long long)((uint64_t)bavail*unit),(unsigned long long)(blocks*unit));
+        if(!valid)return -1;
+        if(pass&&(unit!=prev_unit||blocks!=prev_blocks))return -1;
+        prev_unit=unit;prev_blocks=blocks;
+        uint64_t free_bytes=(uint64_t)bavail*unit;
+        if(free_bytes<min_available)min_available=free_bytes;
+        LOG("SKYNET V005 native available_bytes=%llu total_bytes=%llu",(unsigned long long)free_bytes,(unsigned long long)(blocks*unit));
         for(size_t off=0;off<64;off+=16)LOG("SKYNET V004 raw offset=%03u %016llx %016llx",(unsigned)off,(unsigned long long)p.raw[off/8],(unsigned long long)p.raw[off/8+1]);
     }
+    *available=min_available;
     return 0;
 }
 #endif
@@ -1524,12 +1531,19 @@ static int download(torrent_t*t) {
     LOG("Existing data: %u/%u pieces verified",g_nhave,t->npieces);
     uint64_t left=t->total-g_have_bytes;struct { uint64_t before; struct statvfs fs; unsigned char tail[512]; } probe;
     memset(&probe,0,sizeof probe);probe.before=UINT64_C(0x534b594e45543031);memset(probe.tail,0xa5,sizeof probe.tail);
-    int one_piece=skynet_one_piece_test(t);
-    LOG("SKYNET V002 diagnostic eligible=%d",one_piece);
+    int public_test=skynet_public_test(t);
+    LOG("SKYNET V005 public full test eligible=%d",public_test);
 #ifndef PORTAL_HOST
-    if(one_piece&&t->nfiles&&t->files[0].fd>=0&&skynet_probe_native_fstatfs(t->files[0].fd)){fail("Native filesystem probe guard changed");return -1;}
+    if(callbacks&&callbacks->diagnostic_one_piece&&!public_test){fail("Public test metadata does not match pinned Big Buck Bunny");return -1;}
+    if(public_test){
+        uint64_t available=0;
+        if(!t->nfiles||t->files[0].fd<0||skynet_probe_native_fstatfs(t->files[0].fd,&available)){fail("Public test free space unknown: invalid native statfs");return -1;}
+        const uint64_t reserve=UINT64_C(16)*1024*1024;
+        LOG("SKYNET V005 STORAGE needed=%llu available=%llu reserve=%llu",(unsigned long long)left,(unsigned long long)available,(unsigned long long)reserve);
+        if(left>available||available-left<reserve){fail("Not enough free space for public test and reserve");return -1;}
+        goto storage_checked;
+    }
 #endif
-    if(one_piece&&g_nhave){LOG("SKYNET V002 verified piece already present; no swarm needed");return 1;}
     if(left){
         LOG("SKYNET V001 statvfs BEGIN size=%u offsets bsize=%u frsize=%u blocks=%u bavail=%u",(unsigned)sizeof probe.fs,(unsigned)offsetof(struct statvfs,f_bsize),(unsigned)offsetof(struct statvfs,f_frsize),(unsigned)offsetof(struct statvfs,f_blocks),(unsigned)offsetof(struct statvfs,f_bavail));
         errno=0;
@@ -1552,9 +1566,7 @@ static int download(torrent_t*t) {
                 for(size_t i=0;i<sizeof probe.tail;i++)if(probe.tail[i]!=0xa5)over++;
                 LOG("SKYNET V002 sentinel statvfs END rc=%d errno=%d bytes_changed=%u guard_changed=%u",rr,re,(unsigned)written,(unsigned)over);
                 if(over||probe.before!=UINT64_C(0x534b594e45543031)){fail("statvfs guard changed; refusing unsafe storage check");return -1;}
-                if(!one_piece){fail("Free space unknown: statvfs returned zero geometry");return -1;}
-                LOG("SKYNET V002 free space unknown; allowing only verified Big Buck Bunny one-piece diagnostic");
-                goto storage_checked;
+                fail("Free space unknown: statvfs returned zero geometry");return -1;
             }
             if(unit<512||unit>1048576||(unit&(unit-1))||!fs.f_blocks||(uint64_t)fs.f_bavail>(uint64_t)fs.f_blocks||(uint64_t)fs.f_blocks>UINT64_MAX/unit){fail("Free space unknown: invalid statvfs geometry");return -1;}
             uint64_t available=(uint64_t)fs.f_bavail*unit;
@@ -1565,9 +1577,30 @@ static int download(torrent_t*t) {
             fail("Free space unknown: statvfs failed");return -1;
         }
     }
+#ifndef PORTAL_HOST
 storage_checked:
+#endif
     if(g_nhave<t->npieces){int r=swarm(t);if(stopped()||g_stopped)return 1;if(r||g_nhave!=t->npieces){if(!io_failed&&!last_error[0])fail("Torrent download did not complete." LOG_HINT);return -1;}}
     for(size_t i=0;i<t->nfiles;i++){if(ftruncate(t->files[i].fd,t->files[i].len)||fsync(t->files[i].fd)){fail("Could not flush completed files to disk");return -1;}}
+    if(public_test){
+        // Read back the entire flushed public fixture; a passing network hash
+        // alone does not verify that the stored bytes are intact.
+        uint8_t *buf=malloc(t->plen),hash[20];
+        if(!buf){fail("Public test readback allocation failed");return -1;}
+        uint64_t verified=0;
+        report(t,"Verifying completed public test files",0);
+        for(uint32_t i=0;i<t->npieces;i++){
+            if(stopped()){free(buf);return 1;}
+            uint32_t n=piece_len(t,i);
+            int bad=io_range(t,(uint64_t)i*t->plen,buf,n,0);
+            if(!bad){sha1(buf,n,hash);bad=memcmp(hash,t->hashes+i*20,20)!=0;}
+            if(bad){free(buf);t->have[i]=0;checkpoint_save(t,1);fail("Public test readback hash mismatch");return -1;}
+            verified+=n;
+            if(i%100==0||i+1==t->npieces)LOG("SKYNET V005 disk readback %u/%u bytes=%llu",i+1,t->npieces,(unsigned long long)verified);
+        }
+        free(buf);
+        LOG("SKYNET V005 PUBLIC FULL PASS verified=%u/%u bytes=%llu",g_nhave,t->npieces,(unsigned long long)verified);
+    }
     checkpoint_save(t,1);LOG("Download complete");report(t,"Complete",0);return 0;
 }
 int torrent_run(const char*metainfo,const char*destination,const torrent_callbacks*cb) {
