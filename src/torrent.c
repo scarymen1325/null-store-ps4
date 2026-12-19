@@ -767,7 +767,7 @@ static int load_torrent(torrent_t*t,const uint8_t*data,size_t len) {
         for(size_t j=0;j<i;j++)if(!strcmp(f->path,t->files[j].path)){fail("Duplicate torrent file path");return -1;}
         f->off=t->total;f->len=length->i;t->total+=f->len;
     }
-    if(!t->total||t->npieces!=(t->total+t->plen-1)/t->plen){fail("Piece hashes do not match torrent size");return -1;}
+    if(!t->total||t->npieces!=(t->total-1)/t->plen+1){fail("Piece hashes do not match torrent size");return -1;}
     B*an=bget(t->root,"announce");if(an&&an->t=='s'&&add_tracker(t,an->s,an->n))return -1;
     B*al=bget(t->root,"announce-list");if(al&&al->t=='l')for(size_t i=0;i<al->cnt;i++)if(al->v[i]->t=='l')for(size_t j=0;j<al->v[i]->cnt;j++){B*v=al->v[i]->v[j];if(v->t=='s'&&add_tracker(t,v->s,v->n))return -1;}
     B*private_flag=bget(info,"private");if(!t->ntrackers&&private_flag&&private_flag->t=='i'&&private_flag->i==1){fail("Private torrent has no supported trackers");return -1;}
@@ -788,7 +788,7 @@ static int io_range(torrent_t*t,uint64_t off,uint8_t*buf,size_t n,int wr) {
 static uint32_t piece_len(torrent_t *t, uint32_t i) {
     return (i == t->npieces - 1) ? (uint32_t)(t->total - (uint64_t)i * t->plen) : t->plen;
 }
-// Native storage and cooperative stop are restricted to the pinned public Creative Commons test.
+// Identify the existing public test for its additional end-to-end disk verification.
 static int skynet_public_test(const torrent_t*t){
 #ifndef PORTAL_HOST
     static const uint8_t bbb_hash[20]={0xdd,0x82,0x55,0xec,0xdc,0x7c,0xa5,0x5f,0xb0,0xbb,0xf8,0x13,0x23,0xd8,0x70,0x62,0xdb,0x1f,0x6d,0x1c};
@@ -1444,11 +1444,9 @@ cleanup:
     shutdown_start=now_ms();
     __atomic_store_n(&g_quit,1,__ATOMIC_RELEASE);
 #ifndef PORTAL_HOST
-    if(skynet_public_test(t)){
-        LOG("SKYNET V003 cooperative stop; resolver abort omitted for public diagnostic only; threads http=%d udp=%d dht=%d",th_ok[0],th_ok[1],th_ok[2]);
-    }else{
-        for(int i=0;i<3;i++)if(rids[i]>=0){LOG("SKYNET V001 resolver abort BEGIN slot=%d id=%d",i,rids[i]);sceNetResolverAbort(rids[i],0);LOG("SKYNET V001 resolver abort END slot=%d",i);}
-    }
+    // ResolverAbort crashed on PS4 11.00 during the existing public test.
+    // Signal shutdown and join every started thread before destroying resolvers.
+    LOG("SKYNET V007 cooperative stop; threads http=%d udp=%d dht=%d",th_ok[0],th_ok[1],th_ok[2]);
 #endif
     {int64_t now=now_ms();for(int k=0;k<MAX_CONN;k++)if(conns[k].state){LOG("SKYNET V001 peer cleanup BEGIN slot=%d",k);conn_kill(&conns[k],K_QUIT,"shutdown");conn_close(t,&conns[k],now);LOG("SKYNET V001 peer cleanup END slot=%d",k);}}
     if(lfd>=0){LOG("SKYNET V001 listener close BEGIN");close(lfd);LOG("SKYNET V001 listener close END");}
@@ -1521,29 +1519,30 @@ static int download(torrent_t*t) {
     if(recheck(t))return -1;
     g_nhave=count_have(t);g_have_bytes=have_bytes(t);
     LOG("Existing data: %u/%u pieces verified",g_nhave,t->npieces);
-    uint64_t left=t->total-g_have_bytes;struct { uint64_t before; struct statvfs fs; unsigned char tail[512]; } probe;
-    memset(&probe,0,sizeof probe);probe.before=UINT64_C(0x534b594e45543031);memset(probe.tail,0xa5,sizeof probe.tail);
+    if(g_have_bytes>t->total){fail("Verified byte count exceeds torrent size");return -1;}
+    uint64_t left=t->total-g_have_bytes;
     int public_test=skynet_public_test(t);
     LOG("SKYNET V005 public full test eligible=%d",public_test);
 #ifndef PORTAL_HOST
     if(callbacks&&callbacks->diagnostic_one_piece&&!public_test){fail("Public test metadata does not match pinned Big Buck Bunny");return -1;}
-    if(public_test){
+    if(left){
         uint64_t available=0;
         struct stat root_file;
-        if(!t->nfiles||t->files[0].fd<0||portalDescriptorInfo(t->files[0].fd,&root_file)){fail("Public test storage descriptor unavailable");return -1;}
+        if(!t->nfiles||t->files[0].fd<0||portalDescriptorInfo(t->files[0].fd,&root_file)||!S_ISREG(root_file.st_mode)){fail("Storage descriptor unavailable");return -1;}
         for(size_t i=0;i<t->nfiles;i++){
             struct stat st;
-            if(t->files[i].fd<0||portalDescriptorInfo(t->files[i].fd,&st)||!S_ISREG(st.st_mode)||st.st_dev!=root_file.st_dev){fail("Public test files are not on a single available volume");return -1;}
+            if(t->files[i].fd<0||portalDescriptorInfo(t->files[i].fd,&st)||!S_ISREG(st.st_mode)||st.st_dev!=root_file.st_dev){fail("Download files are not on a single available volume");return -1;}
         }
-        LOG("SKYNET V006 storage target=%s device=%llu files=%u",output_dir,(unsigned long long)root_file.st_dev,(unsigned)t->nfiles);
-        if(skynet_probe_native_fstatfs(t->files[0].fd,&available)){fail("Public test free space unknown: invalid native statfs");return -1;}
+        LOG("SKYNET V007 storage target=%s device=%llu files=%u",output_dir,(unsigned long long)root_file.st_dev,(unsigned)t->nfiles);
+        if(skynet_probe_native_fstatfs(t->files[0].fd,&available)){fail("Free space unknown: invalid native statfs");return -1;}
         const uint64_t reserve=UINT64_C(16)*1024*1024;
-        LOG("SKYNET V006 STORAGE needed=%llu available=%llu reserve=%llu",(unsigned long long)left,(unsigned long long)available,(unsigned long long)reserve);
-        if(!skynet_storage_fits(available,left,reserve)){fail("Not enough free space for public test and reserve");return -1;}
-        goto storage_checked;
+        LOG("SKYNET V007 STORAGE needed=%llu available=%llu reserve=%llu",(unsigned long long)left,(unsigned long long)available,(unsigned long long)reserve);
+        if(!skynet_storage_fits(available,left,reserve)){char message[256];snprintf(message,sizeof message,"Not enough free space: need %llu MB plus 16 MB reserve, available %llu MB",(unsigned long long)(left/(1024*1024)),(unsigned long long)(available/(1024*1024)));fail(message);return -1;}
     }
-#endif
+#else
     if(left){
+        struct { uint64_t before; struct statvfs fs; unsigned char tail[512]; } probe;
+        memset(&probe,0,sizeof probe);probe.before=UINT64_C(0x534b594e45543031);memset(probe.tail,0xa5,sizeof probe.tail);
         LOG("SKYNET V001 statvfs BEGIN size=%u offsets bsize=%u frsize=%u blocks=%u bavail=%u",(unsigned)sizeof probe.fs,(unsigned)offsetof(struct statvfs,f_bsize),(unsigned)offsetof(struct statvfs,f_frsize),(unsigned)offsetof(struct statvfs,f_blocks),(unsigned)offsetof(struct statvfs,f_bavail));
         errno=0;
         int sr=statvfs(output_dir,&probe.fs),se=errno;
@@ -1576,8 +1575,6 @@ static int download(torrent_t*t) {
             fail("Free space unknown: statvfs failed");return -1;
         }
     }
-#ifndef PORTAL_HOST
-storage_checked:
 #endif
     if(g_nhave<t->npieces){int r=swarm(t);if(stopped()||g_stopped)return 1;if(r||g_nhave!=t->npieces){if(!io_failed&&!last_error[0])fail("Torrent download did not complete." LOG_HINT);return -1;}}
     for(size_t i=0;i<t->nfiles;i++){if(ftruncate(t->files[i].fd,t->files[i].len)||fsync(t->files[i].fd)){fail("Could not flush completed files to disk");return -1;}}
