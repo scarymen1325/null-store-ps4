@@ -970,8 +970,8 @@ static void tracker_loop(int udp,int rid){
         if(udp)announce_udp(due,g_t,rid);else announce_http(due,g_t,rid);
     }
 }
-static void*tracker_http_thread(void*a){session_bind((torrent_session*)a);tracker_loop(0,rids[0]);return NULL;}
-static void*tracker_udp_thread(void*a){session_bind((torrent_session*)a);tracker_loop(1,rids[1]);return NULL;}
+static void*tracker_http_thread(void*a){session_bind((torrent_session*)a);LOG("SKYNET V003 HTTP thread entered");tracker_loop(0,rids[0]);LOG("SKYNET V003 HTTP thread exiting");return NULL;}
+static void*tracker_udp_thread(void*a){session_bind((torrent_session*)a);LOG("SKYNET V003 UDP thread entered");tracker_loop(1,rids[1]);LOG("SKYNET V003 UDP thread exiting");return NULL;}
 
 /* ---------------- DHT (BEP 5 get_peers, read-only BEP 43) ---------------- */
 #define DHT_MAX 256
@@ -994,7 +994,7 @@ static size_t dht_seed(torrent_t*t,dht_node*nodes,size_t*count,int rid){
     return *count-before;
 }
 static void*dht_thread(void*arg){
-    session_bind((torrent_session*)arg);torrent_t*t=g_t;int rid=rids[2];
+    session_bind((torrent_session*)arg);torrent_t*t=g_t;int rid=rids[2];LOG("SKYNET V003 DHT thread entered");
     dht_node*nodes=calloc(DHT_MAX,sizeof *nodes);int fd=nb_socket(AF_INET,SOCK_DGRAM);
     if(!nodes||fd<0){int e=errno;LOG("DHT: cannot start: " EFMT,EARG(e));dht_set_status("DHT unavailable (socket error)");free(nodes);if(fd>=0)close(fd);return NULL;}
     size_t count=0;uint8_t local_id[20];sha1(peer_id,20,local_id);int64_t next_run=0,last_run=0;int runs=0;
@@ -1046,7 +1046,7 @@ static void*dht_thread(void*arg){
         pthread_mutex_lock(&st_lock);np=need_peers;pthread_mutex_unlock(&st_lock);
         next_run=now_ms()+(np?60000:300000);
     }
-    close(fd);free(nodes);return NULL;
+    close(fd);free(nodes);LOG("SKYNET V003 DHT thread exiting");return NULL;
 }
 /* ---------------- peer wire (many peers, one poll loop) ---------------- */
 static int bit(const uint8_t *bf, uint32_t i) { return bf[i >> 3] & (0x80 >> (i & 7)); }
@@ -1443,7 +1443,11 @@ cleanup:
     shutdown_start=now_ms();
     __atomic_store_n(&g_quit,1,__ATOMIC_RELEASE);
 #ifndef PORTAL_HOST
-    for(int i=0;i<3;i++)if(rids[i]>=0){LOG("SKYNET V001 resolver abort BEGIN slot=%d id=%d",i,rids[i]);sceNetResolverAbort(rids[i],0);LOG("SKYNET V001 resolver abort END slot=%d",i);}
+    if(skynet_one_piece_test(t)){
+        LOG("SKYNET V003 cooperative stop; resolver abort omitted for public diagnostic only; threads http=%d udp=%d dht=%d",th_ok[0],th_ok[1],th_ok[2]);
+    }else{
+        for(int i=0;i<3;i++)if(rids[i]>=0){LOG("SKYNET V001 resolver abort BEGIN slot=%d id=%d",i,rids[i]);sceNetResolverAbort(rids[i],0);LOG("SKYNET V001 resolver abort END slot=%d",i);}
+    }
 #endif
     {int64_t now=now_ms();for(int k=0;k<MAX_CONN;k++)if(conns[k].state){LOG("SKYNET V001 peer cleanup BEGIN slot=%d",k);conn_kill(&conns[k],K_QUIT,"shutdown");conn_close(t,&conns[k],now);LOG("SKYNET V001 peer cleanup END slot=%d",k);}}
     if(lfd>=0){LOG("SKYNET V001 listener close BEGIN");close(lfd);LOG("SKYNET V001 listener close END");}

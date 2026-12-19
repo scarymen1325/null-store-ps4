@@ -9,3 +9,7 @@ Build using the existing Build workflow; if Actions are disabled on the fork, en
 ## v002
 
 On PS4 11.00, v001 statvfs returned success with all-zero geometry and intact guards. v002 adds a sentinel-filled repeat probe, logs changed bytes, rejects invalid geometry, and permits the zero-geometry case only for an explicit built-in Big Buck Bunny connection test whose infohash and metadata dimensions match the known public torrent. The test stops after one verified piece. Verify at least 300 MiB free on the console manually before testing. Other jobs fail closed on unknown storage. Do not start the background worker. Use a fresh data folder (or a new diagnostic job with no verified pieces). This is an isolation experiment, not a production free-space fix. No signal handler installed.
+
+## v003
+
+Physical v002 confirmed a crash after resolver abort BEGIN slot=0, without a matching END. All ten trackers in that test were UDP, so HTTP slot 0 had no worker. Also statvfs sentinel test changed zero bytes. v003 omits sceNetResolverAbort only for the explicit hash-pinned Big Buck Bunny one-piece diagnostic; keep the cooperative quit flag, close peer connections, join started threads, then destroy resolvers and pool in existing order. Added discovery thread entry/exit logs. Wait for natural shutdown (a synchronous DNS operation may delay it); if hung, save trace rather than forcing repeated network actions. v002 storage restrictions remain. No production fix or guarantee yet.
