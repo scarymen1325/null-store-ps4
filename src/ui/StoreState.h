@@ -9,6 +9,9 @@
 
 #include "download_model.h"
 #include "download_paths.h"
+#ifndef PORTAL_HOST
+#include "skynet_usb_inventory.h"
+#endif
 #include "installer.h"
 #include "game_details.h"
 #ifdef _WIN32
@@ -467,6 +470,7 @@ struct StoreState {
             folderChoices.push_back({"/data  ·  Internal storage","/data"});
             #endif
 #ifndef PORTAL_HOST
+            skynetUsbInventory();
             for(int port=0;port<8;++port){
                 auto path="/mnt/usb"+std::to_string(port);
                 if(mountedUsbVolume(path))
