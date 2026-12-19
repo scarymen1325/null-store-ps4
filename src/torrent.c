@@ -23,6 +23,7 @@
 #include <arpa/inet.h>
 #include <limits.h>
 #include <sys/statvfs.h>
+#include <stddef.h>
 #include "torrent.h"
 #include "net_compat.h"
 #include <pthread.h>
@@ -140,6 +141,7 @@ static void sleep_ms(int ms){struct timespec d={ms/1000,(long)(ms%1000)*1000000L
 static FILE*log_file;static long log_size;
 #endif
 static void LOG(const char *fmt, ...) {
+    int trace_errno=errno;
     char line[600];va_list ap;va_start(ap,fmt);vsnprintf(line,sizeof line,fmt,ap);va_end(ap);
     int64_t t=now_ms()-log_t0;if(t<0)t=0;
     pthread_mutex_lock(&log_lock);
@@ -163,9 +165,10 @@ static void LOG(const char *fmt, ...) {
             log_size=0;
         }
     }
-    if(log_file){int k=fprintf(log_file,"[%5lld.%03lld][job %u] %s\n",(long long)(t/1000),(long long)(t%1000),session_current()->ctx_log_id,line);if(k>0)log_size+=k;fflush(log_file);}
+    if(log_file){int k=fprintf(log_file,"[%5lld.%03lld][job %u] %s\n",(long long)(t/1000),(long long)(t%1000),session_current()->ctx_log_id,line);if(k>0)log_size+=k;fflush(log_file);if(!strncmp(line,"SKYNET",6)) (void)fsync(fileno(log_file));}
 #endif
     pthread_mutex_unlock(&log_lock);
+    errno=trace_errno;
 }
 static void log_close(void){
 #ifndef PORTAL_HOST
@@ -1124,8 +1127,13 @@ static void piece_done(torrent_t*t,int a,int64_t now){
         if(bit(c->bf,idx)&&c->wanted){c->wanted--;if(!c->wanted&&c->am_interested){c->am_interested=0;msg(c,3,NULL,0);}}}
     if(g_nhave==1||t->npieces<=100||g_nhave%(t->npieces/100)==0||g_nhave==t->npieces)LOG("Piece %u ok (%u/%u pieces, %llu/%llu bytes)",idx,g_nhave,t->npieces,(unsigned long long)g_have_bytes,(unsigned long long)t->total);
     if(t->resume&&(!t->resume->first_piece_saved||now>=t->resume->save_at)){checkpoint_save(t,1);t->resume->first_piece_saved=1;}
+    const int trace_first=(g_nhave==1);
+    if(trace_first)LOG("SKYNET V001 first-piece progress callback BEGIN");
     report_now("Downloading",active_peers());
-    if(stopped()){g_stopped=1;g_halt=1;}
+    if(trace_first)LOG("SKYNET V001 first-piece progress callback END; stopped callback BEGIN");
+    int stop_after_piece=stopped();
+    if(trace_first)LOG("SKYNET V001 first-piece stopped callback END result=%d",stop_after_piece);
+    if(stop_after_piece){g_stopped=1;g_halt=1;LOG("SKYNET V001 piece requested swarm halt");}
     (void)now;
 }
 static void bf_merge(torrent_t*t,conn_t*c,const uint8_t*src){
@@ -1422,21 +1430,24 @@ static int swarm(torrent_t*t){
     }
     rc=g_nhave==t->npieces?0:-1;
 cleanup:
+    LOG("SKYNET V001 cleanup BEGIN halt=%d stopped=%d io_failed=%d",g_halt,g_stopped,io_failed);
     shutdown_start=now_ms();
     __atomic_store_n(&g_quit,1,__ATOMIC_RELEASE);
 #ifndef PORTAL_HOST
-    for(int i=0;i<3;i++)if(rids[i]>=0)sceNetResolverAbort(rids[i],0);
+    for(int i=0;i<3;i++)if(rids[i]>=0){LOG("SKYNET V001 resolver abort BEGIN slot=%d id=%d",i,rids[i]);sceNetResolverAbort(rids[i],0);LOG("SKYNET V001 resolver abort END slot=%d",i);}
 #endif
-    {int64_t now=now_ms();for(int k=0;k<MAX_CONN;k++)if(conns[k].state){conn_kill(&conns[k],K_QUIT,"shutdown");conn_close(t,&conns[k],now);}}
-    if(lfd>=0)close(lfd);
-    for(int i=0;i<3;i++)if(th_ok[i])pthread_join(th[i],NULL);
-    if(resume_ready)checkpoint_save(t,1);
+    {int64_t now=now_ms();for(int k=0;k<MAX_CONN;k++)if(conns[k].state){LOG("SKYNET V001 peer cleanup BEGIN slot=%d",k);conn_kill(&conns[k],K_QUIT,"shutdown");conn_close(t,&conns[k],now);LOG("SKYNET V001 peer cleanup END slot=%d",k);}}
+    if(lfd>=0){LOG("SKYNET V001 listener close BEGIN");close(lfd);LOG("SKYNET V001 listener close END");}
+    for(int i=0;i<3;i++)if(th_ok[i]){LOG("SKYNET V001 join BEGIN slot=%d",i);int jr=pthread_join(th[i],NULL);LOG("SKYNET V001 join END slot=%d result=%d",i,jr);}
+    if(resume_ready){LOG("SKYNET V001 final checkpoint BEGIN");checkpoint_save(t,1);LOG("SKYNET V001 final checkpoint END");}
     if(socket_compat)LOG("Compatibility shutdown: %d connector workers still completing kernel calls (no torrent state retained)",__atomic_load_n(&connect_workers,__ATOMIC_ACQUIRE));
     if(g_stopped)LOG("Swarm stop completed after %lld ms",(long long)(now_ms()-shutdown_start));
     LOG("Swarm end: %u/%u pieces, %llu blocks received, %llu bytes uploaded, %u peers known, %u handshakes, %u hash fails%s",g_nhave,t->npieces,(unsigned long long)stats.blocks,(unsigned long long)g_up_bytes,(unsigned)ncands,stats.handshakes,stats.hashfail,g_stopped?" (stopped)":"");
+    LOG("SKYNET V001 release swarm buffers BEGIN");
     if(act)for(int a=nact-1;a>=0;a--)act_free(a);
     free(act);act=NULL;free(act_flag);act_flag=NULL;free(avail);avail=NULL;free(conns);conns=NULL;
     pthread_mutex_lock(&st_lock);free(cands);cands=NULL;ncands=0;free(trk);trk=NULL;ntrk=0;pthread_mutex_unlock(&st_lock);
+    LOG("SKYNET V001 cleanup END result=%d",rc);
     return rc;
 }
 
@@ -1445,11 +1456,19 @@ static int download(torrent_t*t) {
     if(recheck(t))return -1;
     g_nhave=count_have(t);g_have_bytes=have_bytes(t);
     LOG("Existing data: %u/%u pieces verified",g_nhave,t->npieces);
-    uint64_t left=t->total-g_have_bytes;struct statvfs fs;
+    uint64_t left=t->total-g_have_bytes;struct { uint64_t before; struct statvfs fs; unsigned char tail[512]; } probe;
+    memset(&probe,0,sizeof probe);probe.before=UINT64_C(0x534b594e45543031);memset(probe.tail,0xa5,sizeof probe.tail);
     if(left){
+        LOG("SKYNET V001 statvfs BEGIN size=%u offsets bsize=%u frsize=%u blocks=%u bavail=%u",(unsigned)sizeof probe.fs,(unsigned)offsetof(struct statvfs,f_bsize),(unsigned)offsetof(struct statvfs,f_frsize),(unsigned)offsetof(struct statvfs,f_blocks),(unsigned)offsetof(struct statvfs,f_bavail));
         errno=0;
-        if(statvfs(output_dir,&fs)==0){
+        int sr=statvfs(output_dir,&probe.fs),se=errno;
+        size_t changed=0;for(size_t i=0;i<sizeof probe.tail;i++)if(probe.tail[i]!=0xa5)changed++;
+        LOG("SKYNET V001 statvfs END rc=%d errno=%d prefix_ok=%d tail_changed=%u",sr,se,probe.before==UINT64_C(0x534b594e45543031),(unsigned)changed);
+        errno=se;
+        if(sr==0){
+            struct statvfs fs=probe.fs;
             uint64_t unit=fs.f_frsize?fs.f_frsize:fs.f_bsize;
+            LOG("SKYNET V001 statvfs fields bsize=%llu frsize=%llu bfree=%llu overflow=%d",(unsigned long long)fs.f_bsize,(unsigned long long)fs.f_frsize,(unsigned long long)fs.f_bfree,unit!=0&&(uint64_t)fs.f_bavail>UINT64_MAX/unit);
             uint64_t available=(uint64_t)fs.f_bavail*unit;
             LOG("STORAGE path=%s needed=%llu available=%llu free_blocks=%llu blocks=%llu block_size=%llu",output_dir,(unsigned long long)left,(unsigned long long)available,(unsigned long long)fs.f_bavail,(unsigned long long)fs.f_blocks,(unsigned long long)unit);
             if(left>available){char message[256];snprintf(message,sizeof message,"Not enough free space at download location: need %llu MB, available %llu MB",(unsigned long long)(left/(1024*1024)),(unsigned long long)(available/(1024*1024)));fail(message);return -1;}
@@ -1480,13 +1499,13 @@ int torrent_run(const char*metainfo,const char*destination,const torrent_callbac
     for(int i=0;i<3;i++){rids[i]=sceNetResolverCreate("NULL_store Torrent",pool,0);if(rids[i]<0){LOG("sceNetResolverCreate failed: 0x%08x",(unsigned)rids[i]);for(int j=0;j<i;j++)sceNetResolverDestroy(rids[j]);for(int j=0;j<3;j++)rids[j]=-1;sceNetPoolDestroy(pool);free(d);fail("Cannot start torrent DNS resolver");goto early;}}
 #endif
     memcpy(peer_id,"-PT0101-",8);for(int i=8;i<20;i++)peer_id[i]='a'+session_random()%26;
-    torrent_t t;int r=load_torrent(&t,d,n);if(r)LOG("Cannot load torrent: %s",last_error[0]?last_error:"invalid metadata");if(!r){resume_init(&t,metainfo);r=download(&t);}free_torrent(&t);free(d);
+    torrent_t t;int r=load_torrent(&t,d,n);if(r)LOG("Cannot load torrent: %s",last_error[0]?last_error:"invalid metadata");if(!r){resume_init(&t,metainfo);r=download(&t);}LOG("SKYNET V001 download returned=%d; free torrent BEGIN",r);free_torrent(&t);free(d);LOG("SKYNET V001 free torrent END");
 #ifndef PORTAL_HOST
-    for(int i=0;i<3;i++){if(rids[i]>=0)sceNetResolverDestroy(rids[i]);rids[i]=-1;}sceNetPoolDestroy(pool);
+    for(int i=0;i<3;i++){if(rids[i]>=0){LOG("SKYNET V001 resolver destroy BEGIN slot=%d",i);sceNetResolverDestroy(rids[i]);LOG("SKYNET V001 resolver destroy END slot=%d",i);}rids[i]=-1;}LOG("SKYNET V001 pool destroy BEGIN");sceNetPoolDestroy(pool);LOG("SKYNET V001 pool destroy END");
 #endif
     if(stopped()||r==1){LOG("Torrent stopped by request");log_close();r=1;goto finish;}
     if(r<0){LOG("Torrent failed: %s",*last_error?last_error:"Torrent failed");if(cb->error)cb->error(cb->user,*last_error?last_error:"Torrent failed");}
     log_close();goto finish;
 early:LOG("Cannot load torrent: %s",*last_error?last_error:"unknown error");log_close();if(cb&&cb->error)cb->error(cb->user,*last_error?last_error:"Cannot load torrent");r=-1;
-finish:free(dns_cache);pthread_mutex_destroy(&st_lock);pthread_mutex_destroy(&time_lock);session_bind(previous);return r;
+finish:LOG("SKYNET V001 session finish result=%d",r);free(dns_cache);pthread_mutex_destroy(&st_lock);pthread_mutex_destroy(&time_lock);session_bind(previous);return r;
 }
