@@ -23,6 +23,7 @@
 #include <arpa/inet.h>
 #include <limits.h>
 #include <sys/statvfs.h>
+#include "skynet_storage.h"
 #include <stddef.h>
 #include "torrent.h"
 #include "net_compat.h"
@@ -1468,7 +1469,7 @@ cleanup:
 // v004 measured a 472-byte FreeBSD 9 layout; v005 requires two valid measurements.
 // Resolve the native export at runtime; do not add a mandatory new import.
 static int skynet_probe_native_fstatfs(int fd,uint64_t*available){
-    uint64_t prev_unit=0,prev_blocks=0,min_available=UINT64_MAX;
+    skynet_storage_info sample[2];size_t extent[2]={0,0};
     _Static_assert(sizeof(OrbisKernelModuleInfo)==352,"PS4 module-info ABI");
     typedef int (*native_fstatfs_fn)(int,void*);
     OrbisKernelModule handles[256]={0};size_t count=0;
@@ -1504,22 +1505,13 @@ static int skynet_probe_native_fstatfs(int fd,uint64_t*available){
         for(size_t i=0;i<sizeof p.after;i++)if(((const unsigned char*)p.after)[i]!=pattern)guard++;
         LOG("SKYNET V004 native fstatfs END pass=%u rc=%d errno=%d changed=%u extent=%u guard=%u",pass,rc,e,(unsigned)changed,(unsigned)last,(unsigned)guard);
         if(guard){LOG("SKYNET V004 guard changed; ending probe");return -1;}
-        if(rc||last!=472||changed<56)return -1;
-        uint32_t version,type;uint64_t unit,iosize,blocks,bfree;int64_t bavail;
-        memcpy(&version,raw,4);memcpy(&type,raw+4,4);
-        memcpy(&unit,raw+16,8);memcpy(&iosize,raw+24,8);
-        memcpy(&blocks,raw+32,8);memcpy(&bfree,raw+40,8);memcpy(&bavail,raw+48,8);
-        int valid=last>=56&&version==UINT32_C(0x20030518)&&unit>=512&&unit<=1048576&&!(unit&(unit-1))&&blocks>0&&bfree<=blocks&&bavail>=0&&(uint64_t)bavail<=bfree&&blocks<=UINT64_MAX/unit;
-        LOG("SKYNET V004 legacy prefix version=0x%08x type=%u bsize=%llu iosize=%llu blocks=%llu bfree=%llu bavail=%lld plausible=%d",version,type,(unsigned long long)unit,(unsigned long long)iosize,(unsigned long long)blocks,(unsigned long long)bfree,(long long)bavail,valid);
-        if(!valid)return -1;
-        if(pass&&(unit!=prev_unit||blocks!=prev_blocks))return -1;
-        prev_unit=unit;prev_blocks=blocks;
-        uint64_t free_bytes=(uint64_t)bavail*unit;
-        if(free_bytes<min_available)min_available=free_bytes;
-        LOG("SKYNET V005 native available_bytes=%llu total_bytes=%llu",(unsigned long long)free_bytes,(unsigned long long)(blocks*unit));
+        if(rc||changed<56||skynet_storage_decode(raw,sizeof p.raw,last,&sample[pass])){LOG("SKYNET V006 invalid native storage geometry");return -1;}
+        extent[pass]=last;
+        const skynet_storage_info *v=&sample[pass];
+        LOG("SKYNET V006 native type=%u unit=%llu blocks=%llu bfree=%llu bavail=%lld available=%llu total=%llu",v->type,(unsigned long long)v->unit,(unsigned long long)v->blocks,(unsigned long long)v->bfree,(long long)v->bavail,(unsigned long long)v->available,(unsigned long long)v->total);
         for(size_t off=0;off<64;off+=16)LOG("SKYNET V004 raw offset=%03u %016llx %016llx",(unsigned)off,(unsigned long long)p.raw[off/8],(unsigned long long)p.raw[off/8+1]);
     }
-    *available=min_available;
+    if(skynet_storage_combine(&sample[0],&sample[1],extent[0],extent[1],available)){LOG("SKYNET V006 inconsistent native storage samples");return -1;}
     return 0;
 }
 #endif
@@ -1537,10 +1529,17 @@ static int download(torrent_t*t) {
     if(callbacks&&callbacks->diagnostic_one_piece&&!public_test){fail("Public test metadata does not match pinned Big Buck Bunny");return -1;}
     if(public_test){
         uint64_t available=0;
-        if(!t->nfiles||t->files[0].fd<0||skynet_probe_native_fstatfs(t->files[0].fd,&available)){fail("Public test free space unknown: invalid native statfs");return -1;}
+        struct stat root_file;
+        if(!t->nfiles||t->files[0].fd<0||portalDescriptorInfo(t->files[0].fd,&root_file)){fail("Public test storage descriptor unavailable");return -1;}
+        for(size_t i=0;i<t->nfiles;i++){
+            struct stat st;
+            if(t->files[i].fd<0||portalDescriptorInfo(t->files[i].fd,&st)||!S_ISREG(st.st_mode)||st.st_dev!=root_file.st_dev){fail("Public test files are not on a single available volume");return -1;}
+        }
+        LOG("SKYNET V006 storage target=%s device=%llu files=%u",output_dir,(unsigned long long)root_file.st_dev,(unsigned)t->nfiles);
+        if(skynet_probe_native_fstatfs(t->files[0].fd,&available)){fail("Public test free space unknown: invalid native statfs");return -1;}
         const uint64_t reserve=UINT64_C(16)*1024*1024;
-        LOG("SKYNET V005 STORAGE needed=%llu available=%llu reserve=%llu",(unsigned long long)left,(unsigned long long)available,(unsigned long long)reserve);
-        if(left>available||available-left<reserve){fail("Not enough free space for public test and reserve");return -1;}
+        LOG("SKYNET V006 STORAGE needed=%llu available=%llu reserve=%llu",(unsigned long long)left,(unsigned long long)available,(unsigned long long)reserve);
+        if(!skynet_storage_fits(available,left,reserve)){fail("Not enough free space for public test and reserve");return -1;}
         goto storage_checked;
     }
 #endif

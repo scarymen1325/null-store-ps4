@@ -22,13 +22,13 @@ build/test_sony_art: tests/test_sony_art.cpp src/sony_art.h src/json_lite.h
 test: test-sony-art
 test-sony-art: build/test_sony_art
 	./build/test_sony_art
-build/torrent_host.o: src/torrent.c src/data_root.h src/torrent.h src/torrent_resume.h src/torrent_checkpoint.h src/path_info.h
+build/torrent_host.o: src/torrent.c src/data_root.h src/torrent.h src/torrent_resume.h src/torrent_checkpoint.h src/path_info.h src/skynet_storage.h
 	$(HOST_CC) -D_DEFAULT_SOURCE -DPORTAL_HOST -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -fsanitize=address,undefined -c $< -o $@
 build/torrent_driver: tests/torrent_driver.c build/torrent_host.o
 	$(HOST_CC) -D_DEFAULT_SOURCE -std=c11 -O1 -g -fsanitize=address,undefined $^ -o $@
-build/test_torrent_unit: tests/test_torrent_unit.c src/torrent.c src/torrent.h src/torrent_resume.h src/torrent_checkpoint.h src/path_info.h
+build/test_torrent_unit: tests/test_torrent_unit.c src/torrent.c src/torrent.h src/torrent_resume.h src/torrent_checkpoint.h src/path_info.h src/skynet_storage.h
 	$(HOST_CC) -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -fsanitize=address,undefined $< -o $@
-build/test_torrent_socket: tests/test_torrent_socket.c src/torrent.c src/torrent.h src/net_compat.h src/torrent_resume.h src/torrent_checkpoint.h src/path_info.h
+build/test_torrent_socket: tests/test_torrent_socket.c src/torrent.c src/torrent.h src/net_compat.h src/torrent_resume.h src/torrent_checkpoint.h src/path_info.h src/skynet_storage.h
 	$(HOST_CC) -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -fsanitize=address,undefined $< -o $@
 build/test_download_manager: tests/test_download_manager.cpp src/download_manager.cpp src/download_manager.h src/download_model.h src/queue_store.h build/torrent_host.o
 	$(HOST_CXX) -DPORTAL_HOST -std=c++17 -O1 -g -fsanitize=address,undefined tests/test_download_manager.cpp src/download_manager.cpp src/debrid.cpp build/torrent_host.o -lpthread -o $@
@@ -120,3 +120,11 @@ build/test_i18n: tests/test_i18n.cpp src/ui/I18n.cpp src/ui/I18n.h
 test: test-i18n
 test-i18n: build/test_i18n
 	./build/test_i18n
+
+.PHONY: test-skynet-storage
+test: test-skynet-storage
+build/test_skynet_storage: tests/test_skynet_storage.c src/skynet_storage.h
+	@mkdir -p build
+	$(HOST_CC) -std=c11 -O1 -g -fsanitize=address,undefined $< -o $@
+test-skynet-storage: build/test_skynet_storage
+	./build/test_skynet_storage
