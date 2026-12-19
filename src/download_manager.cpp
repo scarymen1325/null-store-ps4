@@ -202,7 +202,7 @@ void DownloadManager::loop(WorkerContext*worker){for(;;){pthread_mutex_lock(&mut
             pthread_mutex_unlock(&mutex);
         }
     }
-    if(!meta.empty()&&!stopped(worker)){torrent_callbacks cb={worker,http,stopped,progress,error,traffic};
+    if(!meta.empty()&&!stopped(worker)){torrent_callbacks cb={worker,http,stopped,progress,error,traffic,isDiagnosticTorrent(job.url)?1:0};
         // With a Debrid service chosen in Settings the service fetches the torrent and the files come from it.
         DebridConfig debrid=isDiagnosticTorrent(job.url)?DebridConfig():debridConfig(root);const DebridNet*net=debridNetwork();
         if(debrid.enabled()&&net){

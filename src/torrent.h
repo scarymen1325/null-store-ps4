@@ -14,6 +14,8 @@ typedef struct {
     void (*error)(void *, const char *);
     /* Optional cumulative payload bytes for live throughput before piece verification. */
     void (*traffic)(void *, uint64_t);
+    /* Explicit opt-in for the built-in Big Buck Bunny one-piece diagnostic. */
+    int diagnostic_one_piece;
 } torrent_callbacks;
 /* 0 completed, 1 stopped with files retained, -1 failed. Rechecks existing pieces. */
 /* Query a public HTTP tracker without announcing or joining the swarm. */
