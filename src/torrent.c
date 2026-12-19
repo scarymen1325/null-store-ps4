@@ -1464,6 +1464,59 @@ cleanup:
     return rc;
 }
 
+#ifndef PORTAL_HOST
+// Diagnostic only: FreeBSD 9 statfs prefix is a hypothesis, not a PS4 ABI guarantee.
+// Resolve the native export at runtime; do not add a mandatory new import.
+static int skynet_probe_native_fstatfs(int fd){
+    _Static_assert(sizeof(OrbisKernelModuleInfo)==352,"PS4 module-info ABI");
+    typedef int (*native_fstatfs_fn)(int,void*);
+    OrbisKernelModule handles[256]={0};size_t count=0;
+    int mr=sceKernelGetModuleList(handles,256,&count);
+    LOG("SKYNET V004 module list rc=0x%08x count=%u",(unsigned)mr,(unsigned)count);
+    if(mr)return 0;
+    void *symbol=NULL;
+    for(size_t i=0;i<count&&i<256;i++){
+        OrbisKernelModuleInfo info={0};info.size=sizeof info;
+        if(sceKernelGetModuleInfo(handles[i],&info))continue;
+        info.name[sizeof info.name-1]=0;
+        const char *name=strrchr(info.name,'/');name=name?name+1:info.name;
+        if(strncmp(name,"libkernel",9)!=0)continue;
+        int dr=sceKernelDlsym(handles[i],"_fstatfs",&symbol);
+        LOG("SKYNET V004 lookup %s _fstatfs rc=0x%08x resolved=%d",name,(unsigned)dr,symbol!=NULL);
+        if(!dr&&symbol)break;
+        symbol=NULL;
+    }
+    if(!symbol){LOG("SKYNET V004 native _fstatfs unavailable");return 0;}
+    native_fstatfs_fn call=(native_fstatfs_fn)symbol;
+    // Oversized, aligned output supports measuring the actual write extent without
+    // assuming that the legacy 472-byte FreeBSD statfs is the console's layout.
+    struct { uint64_t before[8]; uint64_t raw[512]; uint64_t after[8]; } p;
+    for(unsigned pass=0;pass<2;pass++){
+        unsigned char pattern=pass?0x5a:0xa5;
+        memset(&p,pattern,sizeof p);
+        LOG("SKYNET V004 native fstatfs BEGIN pass=%u fd=%d capacity=%u",pass,fd,(unsigned)sizeof p.raw);
+        errno=0;int rc=call(fd,p.raw),e=errno;
+        const unsigned char *raw=(const unsigned char*)p.raw;
+        size_t changed=0,last=0,guard=0;
+        for(size_t i=0;i<sizeof p.raw;i++)if(raw[i]!=pattern){changed++;last=i+1;}
+        for(size_t i=0;i<sizeof p.before;i++)if(((const unsigned char*)p.before)[i]!=pattern)guard++;
+        for(size_t i=0;i<sizeof p.after;i++)if(((const unsigned char*)p.after)[i]!=pattern)guard++;
+        LOG("SKYNET V004 native fstatfs END pass=%u rc=%d errno=%d changed=%u extent=%u guard=%u",pass,rc,e,(unsigned)changed,(unsigned)last,(unsigned)guard);
+        if(guard){LOG("SKYNET V004 guard changed; ending probe");return -1;}
+        if(rc||!changed)continue;
+        uint32_t version,type;uint64_t unit,iosize,blocks,bfree;int64_t bavail;
+        memcpy(&version,raw,4);memcpy(&type,raw+4,4);
+        memcpy(&unit,raw+16,8);memcpy(&iosize,raw+24,8);
+        memcpy(&blocks,raw+32,8);memcpy(&bfree,raw+40,8);memcpy(&bavail,raw+48,8);
+        int valid=last>=56&&version==UINT32_C(0x20030518)&&unit>=512&&unit<=1048576&&!(unit&(unit-1))&&blocks>0&&bfree<=blocks&&bavail>=0&&(uint64_t)bavail<=bfree&&blocks<=UINT64_MAX/unit;
+        LOG("SKYNET V004 legacy prefix version=0x%08x type=%u bsize=%llu iosize=%llu blocks=%llu bfree=%llu bavail=%lld plausible=%d",version,type,(unsigned long long)unit,(unsigned long long)iosize,(unsigned long long)blocks,(unsigned long long)bfree,(long long)bavail,valid);
+        if(valid)LOG("SKYNET V004 candidate available_bytes=%llu total_bytes=%llu (diagnostic only)",(unsigned long long)((uint64_t)bavail*unit),(unsigned long long)(blocks*unit));
+        for(size_t off=0;off<64;off+=16)LOG("SKYNET V004 raw offset=%03u %016llx %016llx",(unsigned)off,(unsigned long long)p.raw[off/8],(unsigned long long)p.raw[off/8+1]);
+    }
+    return 0;
+}
+#endif
+
 static int download(torrent_t*t) {
     LOG("Torrent: %s, %llu bytes, %u pieces of %u bytes, %u files, %u trackers",t->name,(unsigned long long)t->total,t->npieces,t->plen,(unsigned)t->nfiles,(unsigned)t->ntrackers);
     if(recheck(t))return -1;
@@ -1473,6 +1526,9 @@ static int download(torrent_t*t) {
     memset(&probe,0,sizeof probe);probe.before=UINT64_C(0x534b594e45543031);memset(probe.tail,0xa5,sizeof probe.tail);
     int one_piece=skynet_one_piece_test(t);
     LOG("SKYNET V002 diagnostic eligible=%d",one_piece);
+#ifndef PORTAL_HOST
+    if(one_piece&&t->nfiles&&t->files[0].fd>=0&&skynet_probe_native_fstatfs(t->files[0].fd)){fail("Native filesystem probe guard changed");return -1;}
+#endif
     if(one_piece&&g_nhave){LOG("SKYNET V002 verified piece already present; no swarm needed");return 1;}
     if(left){
         LOG("SKYNET V001 statvfs BEGIN size=%u offsets bsize=%u frsize=%u blocks=%u bavail=%u",(unsigned)sizeof probe.fs,(unsigned)offsetof(struct statvfs,f_bsize),(unsigned)offsetof(struct statvfs,f_frsize),(unsigned)offsetof(struct statvfs,f_blocks),(unsigned)offsetof(struct statvfs,f_bavail));
